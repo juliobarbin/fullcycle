@@ -1,0 +1,157 @@
+==============================================================
+TUTORIAL — RAG PDF com LangChain + Postgres/pgVector + Gemini
+==============================================================
+
+Projeto: ingestao de PDF em banco vetorial (pgvector) e chat
+CLI que responde apenas com base no conteudo do PDF.
+
+--------------------------------------------------------------
+1) PRE-REQUISITOS (ja instalados nesta maquina)
+--------------------------------------------------------------
+- Python 3.10+
+- PostgreSQL 14 (nativo, via apt)
+- Extensao pgvector 0.8.2 (postgresql-14-pgvector)
+- Banco "rag" criado com extensao "vector" habilitada
+- Usuario: postgres / senha: postgres / porta: 5432
+
+Verificar Postgres ativo:
+  systemctl status postgresql --no-pager | head -5
+
+Verificar conexao + extensao:
+  psql "postgresql://postgres:postgres@localhost:5432/rag" \
+       -c "SELECT extname FROM pg_extension;"
+  (deve listar: plpgsql, vector)
+
+--------------------------------------------------------------
+2) ESTRUTURA DO PROJETO
+--------------------------------------------------------------
+/var/www/html/fullcycle/
+├── docker-compose.yml      # opcional (nao usado, Postgres e nativo)
+├── requirements.txt        # dependencias Python
+├── .env                    # variaveis (GOOGLE_API_KEY, DATABASE_URL, ...)
+├── .env.example
+├── document.pdf            # PDF a ser ingerido
+├── make_sample_pdf.py      # gera PDF sintetico de demonstracao
+├── setup_pgvector.sh       # script de instalacao do pgvector
+├── src/
+│   ├── ingest.py           # le PDF, faz chunks, gera embeddings, grava no Postgres
+│   ├── search.py           # busca semantica + chamada LLM
+│   └── chat.py             # CLI interativo
+├── venv/                   # ambiente virtual Python
+└── tutorial.txt            # este arquivo
+
+--------------------------------------------------------------
+3) CONFIGURACAO (.env)
+--------------------------------------------------------------
+GOOGLE_API_KEY=AIza...                # chave Gemini (aistudio.google.com/apikey)
+DATABASE_URL=postgresql+psycopg://postgres:postgres@localhost:5432/rag
+PG_COLLECTION_NAME=documents_gemini   # nome da colecao no pgvector
+PDF_PATH=document.pdf
+EMBEDDING_MODEL=models/gemini-embedding-001
+LLM_MODEL=gemini-2.5-flash-lite
+
+--------------------------------------------------------------
+4) PRIMEIRA EXECUCAO (do zero)
+--------------------------------------------------------------
+cd /var/www/html/fullcycle
+
+# (a) Ambiente virtual + dependencias (so na primeira vez):
+python3 -m venv venv
+./venv/bin/pip install --upgrade pip
+./venv/bin/pip install -r requirements.txt
+
+# (b) Garantir que document.pdf esta na raiz do projeto.
+
+# (c) Ingestao (le PDF, faz chunks de 1000 chars / overlap 150,
+#     gera embeddings Gemini e grava no Postgres):
+./venv/bin/python src/ingest.py
+
+# (d) Chat CLI:
+./venv/bin/python src/chat.py
+
+--------------------------------------------------------------
+5) USO DO CHAT
+--------------------------------------------------------------
+Apos rodar chat.py, digite a pergunta apos "PERGUNTA: " e Enter.
+Para sair: digite "sair" ou Ctrl+D.
+
+Exemplos compativeis com PDF atual (lista de empresas):
+  PERGUNTA: Qual o faturamento da Empresa SuperTechIABrazil?
+  RESPOSTA: R$ 10.000.000,00
+
+  PERGUNTA: Qual o faturamento da Alfa Energia S.A.?
+  RESPOSTA: R$ 722.875.391,46
+
+  PERGUNTA: Em que ano foi fundada a Alfa IA Industria?
+  RESPOSTA: 2020
+
+  PERGUNTA: Quantos clientes temos em 2024?
+  RESPOSTA: Nao tenho informacoes necessarias para responder sua pergunta.
+
+  PERGUNTA: Qual a capital da Franca?
+  RESPOSTA: Nao tenho informacoes necessarias para responder sua pergunta.
+
+--------------------------------------------------------------
+6) TROCAR DE PDF
+--------------------------------------------------------------
+cp /caminho/novo.pdf /var/www/html/fullcycle/document.pdf
+
+# Limpar embeddings antigos (evita misturar PDFs):
+psql "postgresql://postgres:postgres@localhost:5432/rag" -c \
+  "DELETE FROM langchain_pg_embedding WHERE collection_id IN \
+   (SELECT uuid FROM langchain_pg_collection WHERE name='documents_gemini');"
+
+# Re-ingerir:
+./venv/bin/python src/ingest.py
+
+# Chat:
+./venv/bin/python src/chat.py
+
+--------------------------------------------------------------
+7) FAZER UMA PERGUNTA UNICA (sem chat interativo)
+--------------------------------------------------------------
+./venv/bin/python src/search.py "Sua pergunta aqui?"
+
+--------------------------------------------------------------
+8) PARAMETROS TECNICOS
+--------------------------------------------------------------
+- Chunking: RecursiveCharacterTextSplitter
+    chunk_size = 1000 caracteres
+    chunk_overlap = 150 caracteres
+- Embeddings: Gemini (models/gemini-embedding-001) - 768 ou 3072 dims
+- Busca: PGVector.similarity_search_with_score(query, k=10)
+- LLM: gemini-2.5-flash-lite, temperature=0
+- Prompt: forca resposta apenas com base no CONTEXTO; fora dele
+  responde "Nao tenho informacoes necessarias..."
+- Ingestao em lotes (batch=5, sleep=4s) para nao estourar rate limit
+  do free tier do Gemini.
+
+--------------------------------------------------------------
+9) PROBLEMAS COMUNS
+--------------------------------------------------------------
+* "RESOURCE_EXHAUSTED 429" no ingest:
+    Free tier Gemini estourou. Espere 1 minuto e rode de novo
+    (script ja tem retry com backoff).
+
+* "PDF nao encontrado":
+    Coloque document.pdf na raiz /var/www/html/fullcycle/
+
+* Postgres recusa conexao:
+    sudo systemctl restart postgresql
+    psql "postgresql://postgres:postgres@localhost:5432/rag" -c "SELECT 1;"
+
+* Trocar para OpenAI no futuro:
+    - .env: OPENAI_API_KEY=sk-...
+                EMBEDDING_MODEL=text-embedding-3-small
+                LLM_MODEL=gpt-4o-mini
+    - editar imports em ingest.py e search.py:
+        from langchain_openai import OpenAIEmbeddings, ChatOpenAI
+        (substitui as classes Gemini correspondentes)
+    - usar NOVO PG_COLLECTION_NAME (dimensao do vetor muda).
+
+--------------------------------------------------------------
+10) RESUMO ULTRA RAPIDO
+--------------------------------------------------------------
+cd /var/www/html/fullcycle
+./venv/bin/python src/ingest.py   # uma vez por PDF novo
+./venv/bin/python src/chat.py     # interagir
